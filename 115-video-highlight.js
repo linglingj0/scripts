@@ -2,8 +2,8 @@
 // ==UserScript==
 // @name         115 高能时刻管理器
 // @namespace    https://115.com/
-// @version      1.5.0
-// @description  115视频高能时刻收藏、持久化保存和快速跳转（仅在115视频播放页显示界面）
+// @version      1.6.0
+// @description  115视频高能时刻收藏、持久化保存和快速跳转（支持旧版与新版 /players/video 播放页）
 // @author       ChatGPT
 // @match        https://115.com/*
 // @match        https://*.115.com/*
@@ -27,6 +27,10 @@
     const STYLE_ID = 'tm115-he-style';
     const BALL_ID = 'tm115-he-ball';
     const TOAST_ID = 'tm115-he-toast';
+
+    // 新版播放页把视频标识放在路径里：
+    // https://115.com/players/video/<pick_code>
+    const NEW_PLAYER_PATH = /^\/players\/video\/([^/?#]+)/;
 
     // 只有地址栏中带有这些参数的页面才认定为视频播放页
     // 115 官网首页（https://115.com/）等页面即使出现宣传视频，
@@ -166,6 +170,20 @@
 
     // 返回 "pickcode:d02hotvlplpxaxx0u" 这样的标识
     function getVideoPageId() {
+        // 新版播放页：/players/video/<pick_code>
+        // 路径里的标识优先，保证切换视频时书签跟着切换
+        const pathMatch = location.pathname.match(NEW_PLAYER_PATH);
+
+        if (pathMatch) {
+            let code = pathMatch[1];
+
+            try {
+                code = decodeURIComponent(code);
+            } catch (_) {}
+
+            if (code) return 'pickcode:' + code;
+        }
+
         const params = getPageParams();
 
         for (const name of VIDEO_ID_PARAMS) {

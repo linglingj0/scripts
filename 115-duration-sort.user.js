@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         115 视频时长排序
 // @namespace    https://115.com/
-// @version      1.0.0
-// @description  在 115 文件列表里按视频时长（play_long）排序，支持升降序、按文件名筛选、点击播放
+// @version      1.1.0
+// @description  在 115 文件列表里按视频时长（play_long）排序，支持升降序、按文件名筛选、点击播放、批量删除
 // @author       ChatGPT
 // @match        https://115.com/*
 // @match        https://*.115.com/*
@@ -28,8 +28,17 @@
     // 取 200 既不会踩上限，几百个文件的目录也只要几次请求
     const PAGE_SIZE = 200;
 
+    // 删除接口：115 的「删除」是移入回收站，可在回收站还原
+    const DELETE_API = 'https://webapi.115.com/rb/delete';
+
+    // 一次删除请求带多少个文件；115 对写操作限频，
+    // 批次之间必须留间隔，否则容易被临时限制
+    const DELETE_CHUNK = 50;
+    const DELETE_GAP = 1500;
+
     // 列表结果的本地缓存：同一个目录 6 小时内不重复拉取
-    const CACHE_KEY = '115_duration_sort_cache_v1';
+    // v2 起每条记录多了 fid（批量删除要用），旧缓存直接废弃
+    const CACHE_KEY = '115_duration_sort_cache_v2';
     const CACHE_TTL = 6 * 60 * 60 * 1000;
     const CACHE_MAX_DIRS = 20;
 
@@ -52,6 +61,8 @@
     let summaryEl = null;
     let statusEl = null;
     let dirBtn = null;
+    let deleteBtn = null;
+    let selectAllEl = null;
     let toastEl = null;
     let toastTimer = null;
 
@@ -61,6 +72,9 @@
     let keyword = '';        // 文件名筛选
     let loading = false;
     let loadToken = 0;       // 防止旧请求覆盖新目录
+
+    let selected = new Set(); // 勾选的文件 key（见 itemKey）
+    let deleting = false;     // 删除进行中，防止重入
 
     // =====================================
     // 2. 通用工具
@@ -206,7 +220,7 @@
 
         const keys = Object.keys(all)
             .sort((a, b) => (all[b].ts || 0) - (all[a].ts || 0))
-            .slice(CACHE_MAX_DIRS);
+            .slice(0, CACHE_MAX_DIRS);
 
         const pruned = {};
 
@@ -305,12 +319,19 @@
 
     function normalize(item) {
         return {
+            fid: String(item.fid || ''),
             pc: String(item.pc || ''),
             n: String(item.n || '未命名'),
             s: Number(item.s) || 0,
             t: String(item.t || ''),
             play_long: Math.max(0, Math.floor(Number(item.play_long) || 0))
         };
+    }
+
+    // 勾选状态用 fid 标识（删除也用它）；
+    // 万一某些视图没有 fid，退回 pickcode 或文件名
+    function itemKey(item) {
+        return String(item.fid || item.pc || item.n);
     }
 
     // =====================================
@@ -416,6 +437,8 @@
     }
 
     function playItem(item) {
+        if (deleting) return;
+
         if (clickInPage(item)) {
             showToast('已在列表中找到，正在播放：' + item.n);
             return;
@@ -426,7 +449,220 @@
     }
 
     // =====================================
-    // 8. 轻提示
+    // 8. 勾选与批量删除
+    // =====================================
+
+    function toggleSelect(item, on) {
+        const key = itemKey(item);
+
+        if (on) selected.add(key);
+        else selected.delete(key);
+
+        render();
+    }
+
+    function clearSelection() {
+        selected.clear();
+
+        if (selectAllEl) {
+            selectAllEl.checked = false;
+            selectAllEl.indeterminate = false;
+        }
+    }
+
+    // 全选只作用于「当前筛选后可见」的条目，
+    // 这样先筛选再全选删除，就是按条件批量删
+    function toggleSelectAll(on) {
+        for (const item of visibleItems()) {
+            const key = itemKey(item);
+
+            if (on) selected.add(key);
+            else selected.delete(key);
+        }
+
+        render();
+    }
+
+    function selectedItems() {
+        return items.filter(item => selected.has(itemKey(item)));
+    }
+
+    // 选中项可能因为刷新而消失，清掉悬空 key
+    function pruneSelection() {
+        const alive = new Set(items.map(itemKey));
+
+        for (const key of [...selected]) {
+            if (!alive.has(key)) selected.delete(key);
+        }
+    }
+
+    function updateSelectAllState() {
+        if (!selectAllEl) return;
+
+        const list = visibleItems();
+        const picked = list.filter(item => selected.has(itemKey(item))).length;
+
+        selectAllEl.checked = Boolean(list.length) && picked === list.length;
+        selectAllEl.indeterminate = picked > 0 && picked < list.length;
+        selectAllEl.disabled = deleting || !list.length;
+    }
+
+    // 删除（移入回收站）。115 要求删除操作不能并发，
+    // 所以这里串行分批，批与批之间 sleep
+    async function deleteChunk(fids) {
+        const body = new URLSearchParams();
+
+        for (const id of fids) body.append('fid[]', id);
+
+        body.set('pid', cid || '0');
+
+        // 跳过「文件将移入回收站」之类的二次确认
+        body.set('ignore_warn', '1');
+
+        const resp = await fetch(DELETE_API, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                Accept: 'application/json, text/plain, */*'
+            },
+            body: body.toString()
+        });
+
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+        const json = await resp.json();
+
+        if (!json || json.state === false) {
+            throw new Error(
+                (json && (json.error || json.msg)) || '删除接口返回失败'
+            );
+        }
+
+        return json;
+    }
+
+    function setBusy(busy) {
+        if (deleteBtn) {
+            deleteBtn.disabled = busy;
+            deleteBtn.textContent = busy ? '删除中…' : '删除选中';
+        }
+
+        if (selectAllEl) selectAllEl.disabled = busy || !visibleItems().length;
+    }
+
+    async function deleteSelected() {
+        if (deleting || loading) return;
+
+        const targets = selectedItems();
+
+        if (!targets.length) {
+            showToast('还没有选中任何视频');
+            return;
+        }
+
+        if (targets.some(item => !item.fid)) {
+            showToast('部分条目没有文件 id，请先点「刷新」重新拉取');
+            return;
+        }
+
+        const count = targets.length;
+        const totalDuration = targets.reduce((sum, item) => sum + item.play_long, 0);
+        const totalSize = targets.reduce((sum, item) => sum + item.s, 0);
+
+        const preview = targets.slice(0, 6).map(item =>
+            '· ' + item.n +
+            (item.play_long ? '（' + fmtDuration(item.play_long) + '）' : '')
+        ).join('\n');
+
+        const more = count > 6 ? '\n… 还有 ' + (count - 6) + ' 个' : '';
+
+        const ok = confirm(
+            '确定删除这 ' + count + ' 个视频吗？\n\n' +
+            '合计时长 ' + fmtDuration(totalDuration) +
+            ' · ' + fmtSize(totalSize) + '\n\n' +
+            preview + more + '\n\n' +
+            '删除后文件会进入 115 回收站，可以在回收站还原。'
+        );
+
+        if (!ok) return;
+
+        // 数量大时再确认一次，避免手滑
+        if (count >= 100) {
+            const again = confirm(
+                '本次要删除 ' + count + ' 个视频，数量较多，再确认一次？'
+            );
+
+            if (!again) return;
+        }
+
+        const fids = targets.map(item => String(item.fid));
+
+        let done = 0;
+        let lastError = '';
+
+        deleting = true;
+        setBusy(true);
+
+        try {
+            for (let i = 0; i < fids.length; i += DELETE_CHUNK) {
+                const chunk = fids.slice(i, i + DELETE_CHUNK);
+
+                setStatus(
+                    '正在删除 ' +
+                    Math.min(i + DELETE_CHUNK, fids.length) +
+                    ' / ' + fids.length + '…'
+                );
+
+                try {
+                    await deleteChunk(chunk);
+                    done += chunk.length;
+
+                    // 只移除这一批成功的条目，失败的原样保留方便重试
+                    const gone = new Set(chunk);
+
+                    items = items.filter(item => !gone.has(String(item.fid)));
+                } catch (e) {
+                    lastError = e && e.message ? e.message : String(e);
+                }
+
+                pruneSelection();
+                render();
+
+                if (i + DELETE_CHUNK < fids.length) await sleep(DELETE_GAP);
+            }
+        } finally {
+            deleting = false;
+            setBusy(false);
+        }
+
+        pruneSelection();
+        saveCached(cid, items);
+        render();
+
+        if (done) {
+            const failed = count - done;
+
+            setStatus(
+                '已删除 ' + done + ' 个视频' +
+                (failed ? '，' + failed + ' 个失败：' + lastError : '') +
+                '（可在 115 回收站还原，刷新原列表后同步）'
+            );
+
+            showToast(
+                '已删除 ' + done + ' 个视频' +
+                (failed ? '，' + failed + ' 个失败' : '') +
+                '，可在回收站还原',
+                failed ? 4000 : 2400
+            );
+        } else {
+            setStatus('删除失败：' + lastError);
+            showToast('删除失败：' + lastError, 4000);
+        }
+    }
+
+    // =====================================
+    // 9. 轻提示
     // =====================================
 
     function showToast(message, duration = 2200) {
@@ -456,7 +692,7 @@
     }
 
     // =====================================
-    // 9. 渲染
+    // 10. 渲染
     // =====================================
 
     function setStatus(text) {
@@ -466,8 +702,23 @@
     function buildRow(item) {
         const row = document.createElement('div');
 
-        row.className = 'tm115-ds-row';
-        row.title = item.n + '\n点击播放';
+        const key = itemKey(item);
+        const picked = selected.has(key);
+
+        row.className = 'tm115-ds-row' + (picked ? ' tm115-ds-checked' : '');
+        row.title = item.n + '\n点击播放，勾选后可批量删除';
+
+        // 勾选框：点它只切换选中，不触发播放
+        const box = document.createElement('input');
+
+        box.type = 'checkbox';
+        box.className = 'tm115-ds-check';
+        box.checked = picked;
+        box.disabled = deleting;
+        box.title = '勾选后可批量删除';
+
+        box.addEventListener('click', e => e.stopPropagation());
+        box.addEventListener('change', () => toggleSelect(item, box.checked));
 
         const dur = document.createElement('span');
 
@@ -493,15 +744,19 @@
         meta.className = 'tm115-ds-meta';
         meta.textContent = fmtSize(item.s);
 
-        row.append(dur, name, meta);
+        row.append(box, dur, name, meta);
 
         row.addEventListener('click', () => playItem(item));
 
         return row;
     }
 
-    function render() {
+    // keepScroll=false 时回到顶部（换目录、排序、筛选时用），
+    // 勾选 / 删除时保持当前位置，避免列表跳回顶上
+    function render(keepScroll = true) {
         if (!listEl) return;
+
+        const scrollTop = keepScroll ? listEl.scrollTop : 0;
 
         const list = visibleItems();
         const frag = document.createDocumentFragment();
@@ -520,9 +775,14 @@
         }
 
         listEl.replaceChildren(frag);
-        listEl.scrollTop = 0;
+        listEl.scrollTop = scrollTop;
 
         renderSummary();
+        updateSelectAllState();
+
+        if (deleteBtn) {
+            deleteBtn.disabled = deleting || loading || !selected.size;
+        }
     }
 
     function renderSummary() {
@@ -539,6 +799,10 @@
             parts.push('匹配 ' + visibleItems().length + ' 个');
         }
 
+        if (selected.size) {
+            parts.push('已选 ' + selected.size + ' 个');
+        }
+
         if (dirBtn) {
             dirBtn.textContent = dir === -1 ? '时长 ↓' : '时长 ↑';
         }
@@ -547,7 +811,7 @@
     }
 
     // =====================================
-    // 10. 载入目录
+    // 11. 载入目录
     // =====================================
 
     async function load(force) {
@@ -558,6 +822,8 @@
             return;
         }
 
+        if (current !== cid) clearSelection();
+
         cid = current;
 
         const token = ++loadToken;
@@ -567,7 +833,8 @@
 
             if (cached) {
                 items = cached.items;
-                render();
+                pruneSelection();
+                render(false);
 
                 const time = new Date(cached.ts).toLocaleTimeString('zh-CN', {
                     hour: '2-digit',
@@ -581,7 +848,7 @@
 
         loading = true;
         items = [];
-        render();
+        render(false);
         setStatus('正在读取目录…');
 
         try {
@@ -597,7 +864,8 @@
 
             items = raw.filter(isVideo).map(normalize);
             saveCached(cid, items);
-            render();
+            pruneSelection();
+            render(false);
 
             setStatus(
                 '已更新（' + new Date().toLocaleTimeString('zh-CN', {
@@ -613,13 +881,13 @@
             if (token === loadToken) {
                 loading = false;
 
-                if (items.length) render();
+                if (items.length) render(false);
             }
         }
     }
 
     // =====================================
-    // 11. 界面样式
+    // 12. 界面样式
     // =====================================
 
     function injectStyle() {
@@ -671,7 +939,7 @@
                 top: 80px;
                 z-index: 2147483001;
 
-                width: 430px;
+                width: 470px;
                 max-height: 72vh;
 
                 display: none;
@@ -807,6 +1075,53 @@
                 background: #35445c;
             }
 
+            #${PANEL_ID} .tm115-ds-row.tm115-ds-checked {
+                background: #2f3d52;
+                box-shadow: inset 0 0 0 1px #3f6ea8;
+            }
+
+            #${PANEL_ID} .tm115-ds-check {
+                flex: 0 0 auto;
+
+                width: 14px;
+                height: 14px;
+                margin: 0;
+
+                accent-color: #2878e5;
+                cursor: pointer;
+            }
+
+            #${PANEL_ID} .tm115-ds-selectall {
+                display: flex;
+                align-items: center;
+                gap: 4px;
+
+                color: #cfd6e0;
+                font-size: 12px;
+                white-space: nowrap;
+
+                cursor: pointer;
+                user-select: none;
+            }
+
+            #${PANEL_ID} .tm115-ds-delete {
+                flex: 0 0 auto;
+
+                background: #8f2f38;
+                white-space: nowrap;
+            }
+
+            #${PANEL_ID} .tm115-ds-delete:hover {
+                background: #b83d48;
+            }
+
+            #${PANEL_ID} .tm115-ds-delete:disabled {
+                color: #7b828d;
+                background: #3a3f47;
+
+                cursor: default;
+            }
+
             #${PANEL_ID} .tm115-ds-dur {
                 flex: 0 0 auto;
                 min-width: 54px;
@@ -901,7 +1216,7 @@
     }
 
     // =====================================
-    // 12. 创建界面
+    // 13. 创建界面
     // =====================================
 
     function createButton() {
@@ -945,7 +1260,7 @@
         dirBtn.title = '切换升序 / 降序';
         dirBtn.addEventListener('click', () => {
             dir = -dir;
-            render();
+            render(false);
         });
 
         const refreshBtn = document.createElement('button');
@@ -982,10 +1297,38 @@
 
         filterEl.addEventListener('input', () => {
             keyword = filterEl.value.trim();
-            render();
+            render(false);
         });
 
-        toolbar.append(filterEl);
+        // 全选（只作用于当前筛选结果）
+        const selectAllWrap = document.createElement('label');
+
+        selectAllWrap.className = 'tm115-ds-selectall';
+        selectAllWrap.title = '全选当前筛选结果';
+
+        selectAllEl = document.createElement('input');
+
+        selectAllEl.type = 'checkbox';
+        selectAllEl.className = 'tm115-ds-check';
+        selectAllEl.disabled = true;
+
+        selectAllEl.addEventListener('change', () => {
+            toggleSelectAll(selectAllEl.checked);
+        });
+
+        selectAllWrap.append(selectAllEl, document.createTextNode('全选'));
+
+        // 批量删除
+        deleteBtn = document.createElement('button');
+
+        deleteBtn.className = 'tm115-ds-delete';
+        deleteBtn.textContent = '删除选中';
+        deleteBtn.title = '把勾选的视频移入 115 回收站';
+        deleteBtn.disabled = true;
+
+        deleteBtn.addEventListener('click', deleteSelected);
+
+        toolbar.append(filterEl, selectAllWrap, deleteBtn);
 
         // 概要
         summaryEl = document.createElement('div');
@@ -1009,7 +1352,7 @@
     }
 
     // =====================================
-    // 13. 显示控制
+    // 14. 显示控制
     // =====================================
 
     function showPanel() {
@@ -1053,7 +1396,7 @@
     }
 
     // =====================================
-    // 14. 初始化
+    // 15. 初始化
     // =====================================
 
     function init() {

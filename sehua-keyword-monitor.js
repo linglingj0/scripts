@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         色花堂新帖监控 v6
 // @namespace    https://www.sehuatang.org/
-// @version      6.6.0
+// @version      6.6.1
 // @description  多关键词监控、搜索/最新发表双模式、板块排除、只检查新主题、通知点击打开帖子、失败冷却
 // @match        *://www.sehuatang.org/*
 // @match        *://sehuatang.org/*
@@ -112,7 +112,11 @@
     const storedState = GM_getValue(STATE_KEY, null) || {};
 
     let statusText = '监控已启动';
-    let lastCheckText = storedState.lastCheck || '尚未检查';
+
+    // 旧版本只把「上次检查」存成格式化字符串；新版本改成只认时间戳，
+    // 这里仅作为迁移时的兜底文案
+    let legacyLastCheckText = storedState.lastCheck || '';
+
     let detailText = storedState.detail || '';
 
     const sleep = ms =>
@@ -146,7 +150,7 @@
     // 把上一轮结果写进 GM 存储，新标签页打开也能看到
     function saveState() {
         GM_setValue(STATE_KEY, {
-            lastCheck: lastCheckText,
+            lastCheck: lastCheckLabel(),
             detail: detailText,
             ts: Date.now()
         });
@@ -1199,10 +1203,31 @@
         }
     }
 
-    // 距离上次检查不足一个间隔的 80%（至少 60 秒）就不再检查，
+    // 「上一次检查完成」的时间戳，是唯一可信来源：
+    // 跳过判断和面板显示的「上次检查」都读它，两处不会再各写各的时间。
+    // 未来的时间戳（系统时间被回拨）会让跳过逻辑永久生效，按无效处理。
+    function readLastCheckTs() {
+        const last = Number(GM_getValue(LAST_CHECK_KEY, 0)) || 0;
+
+        if (!last || last > Date.now() + 60000) return 0;
+
+        return last;
+    }
+
+    function lastCheckLabel() {
+        const last = readLastCheckTs();
+
+        if (!last) {
+            return legacyLastCheckText || '尚未检查';
+        }
+
+        return new Date(last).toLocaleString();
+    }
+
+    // 距离上次检查完成不足一个间隔的 80%（至少 60 秒）就不再检查，
     // 避免「批量打开几个帖子页」时每个新标签页都全量跑一遍
     function isRecentlyChecked() {
-        const last = Number(GM_getValue(LAST_CHECK_KEY, 0)) || 0;
+        const last = readLastCheckTs();
 
         if (!last) return false;
 
@@ -1214,8 +1239,13 @@
         return Date.now() - last < threshold;
     }
 
+    // 只在一次检查真正结束后调用：中途被关页/刷新打断的检查不写时间戳，
+    // 否则后续标签页会误以为「刚刚查过」而一直跳过
     function markCheckTime() {
-        GM_setValue(LAST_CHECK_KEY, Date.now());
+        const now = Date.now();
+
+        GM_setValue(LAST_CHECK_KEY, now);
+        legacyLastCheckText = new Date(now).toLocaleString();
     }
 
     function acquireFallbackLock() {
@@ -1285,9 +1315,6 @@
     }
 
     async function runAllChecks() {
-        // 开始时记一次，让其他标签页立刻知道有人在查
-        markCheckTime();
-
         // 快照关键词：检查途中其他标签页改配置也不会把循环搞乱
         const keywords = [...config.keywords];
 
@@ -1323,7 +1350,6 @@
                         ' 分钟）'
                     : '检查异常：' + error.message;
 
-                lastCheckText = new Date().toLocaleString();
                 markCheckTime();
                 saveState();
                 updatePanel();
@@ -1382,9 +1408,7 @@
                 ? '检查完成，' + errors + ' 个关键词异常'
                 : '检查完成');
 
-        lastCheckText = new Date().toLocaleString();
-
-        // 结束时再记一次，长检查跑完后新标签页也能正确跳过
+        // 检查真正跑完才记录：中断的检查不会让后续标签页误跳过
         markCheckTime();
         saveState();
     }
@@ -1415,7 +1439,10 @@
         // 自动检查（定时器 / 新标签页加载）遇到刚检查过就跳过；
         // 手动「立即检查」不受此限制
         if (!force && isRecentlyChecked()) {
-            statusText = '最近已检查过，本次跳过';
+            statusText =
+                '最近已检查过，本次跳过（上次 ' +
+                lastCheckLabel() +
+                '）';
             updatePanel();
             return;
         }
@@ -1509,7 +1536,7 @@
         };
 
         set('sth-status', statusText);
-        set('sth-last', lastCheckText);
+        set('sth-last', lastCheckLabel());
         set('sth-detail', detailText || '暂无检查记录');
     }
 
@@ -1602,7 +1629,7 @@
 
         panel.innerHTML = `
             <b style="font-size:17px">
-                🔔 色花堂监控 v6.6
+                🔔 色花堂监控 v6.6.1
             </b>
 
             <span id="sth-close"
@@ -1780,7 +1807,7 @@
             GM_setValue(LAST_CHECK_KEY, 0);
 
             detailText = '';
-            lastCheckText = '尚未检查';
+            legacyLastCheckText = '';
             statusText = '记录已清空';
 
             updatePanel();
